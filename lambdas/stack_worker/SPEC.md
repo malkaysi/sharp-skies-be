@@ -4,7 +4,7 @@ Move the video-stacking pipeline out of the FastAPI `/api/stack` route and into
 an SQS-triggered container Lambda, so heavy jobs run in isolation and many
 users can stack videos at the same time.
 
-## Where we left off (2026-11-03)
+## Where we left off (2026-11-30)
 
 **Done:** M0 and M1. The real pipeline runs in the Lambda container locally
 (branch `lambda-m1`). `run_stack()` in `app/services/stack_pipeline.py` is
@@ -55,15 +55,47 @@ jobs/month inside the free tier). Note `cv2.setNumThreads(1)` means the job
 uses ~1 vCPU, which Lambda reaches at ~1769MB — memory above that only adds
 headroom, not speed, until threading is re-enabled (M8).
 
-Follow-ups from M3:
-- Test rows `test-moon2` / `test-img2036` have no `expires_at`; delete them
-  by hand when no longer needed.
+**Done: M4 — SQS + DLQ** (2026-11-30). Handler (image `stack-worker:m4`):
+it reads the SQS event shape (one record, batch size 1) and still
+accepts `{job_id}` for manual console invokes. A bad video, a missing upload
+or a missing job row is marked `failed` and returns normally, so the message
+is deleted. Any other error re-raises so SQS retries it, then sends it to the
+DLQ. Checked offline with mocked S3/DynamoDB.
 
-**Next: M4 — SQS + DLQ.** Start by raising function memory to 4096MB (still
-2048MB). Then create the queue and dead-letter queue, add SQS
-permissions to `stack-worker-role`, add the event source mapping (batch size
-1), set reserved concurrency (5), and update the handler to read the SQS event
-shape. Then M4.5 (memory guard).
+Account Lambda concurrency quota checked: 1000 in us-east-2, so the
+"as low as 10" concern doesn't apply.
+
+Function memory raised to 4096MB (2026-11-30). DLQ `stack-jobs-dlq`
+created, 14-day retention
+(`arn:aws:sqs:us-east-2:277775957682:stack-jobs-dlq`). Main queue
+`stack-jobs` created: visibility timeout 1800s, redrive to the DLQ after
+`maxReceiveCount` 2 (`arn:aws:sqs:us-east-2:277775957682:stack-jobs`).
+Inline policy `stack-worker-sqs` added to `stack-worker-role`
+(ReceiveMessage, DeleteMessage, GetQueueAttributes on `stack-jobs` only).
+
+Image `stack-worker:m4` pushed and deployed (`m3` kept in ECR for
+rollback); smoke-tested with a hand-written SQS-shaped event for a
+nonexistent job → `job not found`, no error.
+
+Event source mapping created: `stack-jobs` → `stack-worker`, batch size 1,
+maximum concurrency 25, Enabled (UUID
+`b1952d5a-5a58-4076-bfbd-1fd60d0b3dd0` — needed to change the cap or
+disable it).
+
+End-to-end via SQS ✅ (2026-11-30, job `test-m4`, `moon2.mp4`, 4096MB,
+warm container): 237 / 47 frames, `done` on receive count 1, Duration
+20.4s (stack 20.1s vs 28.7s at 2GB in M3 — likely extra vCPU at 4GB, partly
+warm vs cold; measure properly in M8), Max Memory Used 536MB, both queues
+empty afterwards.
+
+Corrupt video via SQS ✅ (`test-m4-bad`, 2MB of random bytes): `failed`
+with "No frames could be read from video file" in 372ms, receive count 1,
+message deleted (not just hidden), DLQ empty.
+
+Test rows `test-m4` / `test-m4-bad` and their S3 objects expire on their
+own (7-day TTL and lifecycle rule).
+
+**Next: M4.5 — memory guard for warm containers.**
 
 Nothing gets created in AWS without an explicit go-ahead.
 
@@ -171,7 +203,14 @@ passes through API memory.
   toward 10 GB if peak RSS needs it
 - Timeout: 5 min (pipeline is 30s–2min today); SQS visibility timeout ≥ 6× this
 - Ephemeral storage (`/tmp`): 2 GB
-- Reserved concurrency: 5 to start — caps cost and protects the account limit
+- Concurrency cap: 25 to start (worst case ~$5/hour at 4GB; lower it
+  if that's too loose before upload limits/auth exist in M5), set as the SQS event source mapping's
+  **maximum concurrency** rather than reserved concurrency. With reserved
+  concurrency, a throttled invoke returns the message to the queue and still
+  counts as a receive, so with `maxReceiveCount` = 2 a burst can push jobs
+  that never ran into the DLQ. Maximum concurrency makes the poller hold
+  messages back instead. Reserved concurrency also needs ≥100 unreserved in
+  the account, which isn't possible on a new account with a quota of 10.
 - `cv2.setNumThreads(1)` is no longer required (no shared process) — benchmark
   with OpenCV threading on, since Lambda gets multiple vCPUs at higher memory
 
@@ -251,6 +290,13 @@ DLQ.
 - Render gets an IAM user/keys scoped to: presign S3, `SendMessage`, DynamoDB
   read/write on `stack_jobs`.
 - S3 bucket CORS allows `PUT` from the frontend origins.
+- `queued` status: nothing sets it today (the worker only writes
+  `processing` / `done` / `failed`). `POST /api/jobs/{id}/start` sets
+  `status=queued` and `queued_at` *before* `SendMessage`, so a job waiting
+  behind the concurrency cap (25) reads as `queued`, not stuck.
+  `GET /api/jobs/{id}` returns it as-is. The stale-job check (`processing`
+  older than the Lambda timeout → `failed`) must not apply to `queued` —
+  a queued job can legitimately wait minutes during a burst.
 
 **Done when:** the full flow works with curl: create job → PUT video → start →
 poll until `done` → download PNG.
@@ -258,6 +304,15 @@ poll until `done` → download PNG.
 ### M6 — Frontend + cutover
 - `sharp-skies-fe` `stackVideo` service switches to create → upload → start →
   poll (e.g. every 2s, with a max wait). Processing phase UI stays the same.
+- Show a separate "waiting in line" state while the job is `queued`. Today
+  the UI has only `"processing" | "result"` phases (`types/stacker.ts`) and
+  the pipeline steps are timer-simulated (`pipeline-steps.tsx`), so a long
+  queue wait would look like a stalled pipeline. Start the simulated steps
+  only once status turns `processing`.
+- Max wait covers queue time + processing, not just processing: a burst
+  above the concurrency cap queues jobs for ~40s per round (at a cap of 25,
+  200 jobs ≈ 5 min and 500 jobs ≈ 13 min for the last ones). Start around
+  15 min, and revisit if the cap changes.
 - Remove the inline `POST /api/stack` route and `_cv2_pipeline_lock` once the
   frontend no longer calls it.
 

@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import time
@@ -6,6 +7,7 @@ from decimal import Decimal
 
 import boto3
 import cv2
+from botocore.exceptions import ClientError
 
 from app.services.stack_pipeline import run_stack
 
@@ -25,13 +27,39 @@ table = boto3.resource("dynamodb").Table(TABLE)
 
 
 def handler(event, context):
+    """Entry point for SQS-triggered and manual invocations.
+
+    SQS event: {"Records": [{"body": "{\"job_id\": \"...\"}"}, ...]} —
+    the event source mapping uses batch size 1, so there is one record.
+    Manual test invoke: {"job_id": "..."}.
+
+    Errors that retrying can't fix (bad video, missing job or upload) mark
+    the job `failed` and return normally, so SQS deletes the message.
+    Anything else is re-raised: SQS makes the message visible again,
+    retries it, and moves it to the DLQ after maxReceiveCount attempts.
+    """
+    if "Records" not in event:
+        return process_job(event["job_id"])
+
+    results = []
+    for record in event["Records"]:
+        job_id = json.loads(record["body"])["job_id"]
+        logger.info(
+            "job %s: message %s, receive count %s",
+            job_id,
+            record.get("messageId"),
+            record.get("attributes", {}).get("ApproximateReceiveCount"),
+        )
+        results.append(process_job(job_id))
+    return results
+
+
+def process_job(job_id: str) -> dict:
     """Stack one uploaded video for a job.
 
-    Event: {"job_id": "..."} — filename and top_percent come from the
-    job's `stack_jobs` row. Input is uploads/{job_id}{ext}, output is
-    results/{job_id}.png.
+    Filename and top_percent come from the job's `stack_jobs` row. Input
+    is uploads/{job_id}{ext}, output is results/{job_id}.png.
     """
-    job_id = event["job_id"]
     job = table.get_item(Key={"job_id": job_id}).get("Item")
     if job is None:
         # Nothing to update and retrying won't help.
@@ -49,7 +77,15 @@ def handler(event, context):
 
     try:
         t0 = time.time()
-        s3.download_file(BUCKET, upload_key, local_path)
+        try:
+            s3.download_file(BUCKET, upload_key, local_path)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") not in ("404", "NoSuchKey"):
+                raise
+            # Upload never arrived — retrying won't make it appear.
+            error = "uploaded video not found"
+            _update_job(job_id, status="failed", error=error, finished_at=_now())
+            return {"job_id": job_id, "status": "failed", "error": error}
         download_ms = _ms_since(t0)
 
         t0 = time.time()
