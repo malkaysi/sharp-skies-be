@@ -5,9 +5,10 @@ Runs the video-stacking pipeline (`app/services/video_reader_service.py`,
 `image_io.py`) as a container-image Lambda function, instead of inline in
 the FastAPI `/stack` route.
 
-Status: M1–M4 done — the `stack-jobs` SQS queue triggers the function,
-verified end-to-end with a real and a corrupt video. Next: M4.5 (memory
-guard). See SPEC.md, "Where we
+Status: M1–M4.5 done — the `stack-jobs` SQS queue triggers the function
+(verified with a real and a corrupt video), and a memory guard recycles
+warm environments over `RSS_LIMIT_MB` (default 1024). Next: M5 (API job
+endpoints). See SPEC.md, "Where we
 left off".
 
 ## Why this exists

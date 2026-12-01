@@ -95,7 +95,65 @@ message deleted (not just hidden), DLQ empty.
 Test rows `test-m4` / `test-m4-bad` and their S3 objects expire on their
 own (7-day TTL and lifecycle rule).
 
-**Next: M4.5 — memory guard for warm containers.**
+**Done: M4.5 — memory guard for warm containers** (2026-11-30, image
+`stack-worker:m4.5`). Checked offline with mocked AWS and fake RSS
+readings:
+- A redelivered message for a `done` job returns immediately (no download,
+  no writes).
+- After every job: log current RSS (`/proc/self/statm`); over `RSS_LIMIT_MB`
+  (env var, default 1024) → `gc.collect()` + `malloc_trim(0)` → still over →
+  delete the SQS message itself, then `os._exit(0)`. Deleting first avoids a
+  30-minute wait for the redelivery (visibility timeout) — the `done` check
+  is the backstop if the delete fails.
+- If the job raised and RSS is over the limit, exit *without* deleting, so
+  SQS retries the job as usual in a fresh environment.
+
+Checked in the Lambda base image: 400MB of small Python allocations stayed
+at 406MB RSS after `del`, and dropped to 9MB after `malloc_trim(0)` — the
+trim alone should clear most job-to-job creep.
+
+Done-when test on Lambda ✅ (`RSS_LIMIT_MB=100` temporarily, job `test-m45`,
+`moon2.mp4`):
+- Job ended `done` (237 / 47) exactly once. RSS 81MB before → 186MB after
+  → 105MB after gc + `malloc_trim` → still over 100 → message deleted →
+  `Runtime.ExitError` (expected). Queue and DLQ empty; no redelivery.
+- Duplicate message for `test-m45` sent by hand: "already done, skipping",
+  459ms, row untouched (`updated_at` unchanged). It ran in a fresh process:
+  RSS before 82MB and Max Memory Used 154MB, vs 538MB on the recycled run.
+- `RSS_LIMIT_MB` removed afterwards (back to the 1024MB default).
+
+Real numbers for sizing the limit: after a full `moon2` job, RSS is ~186MB
+and trimming brings it to ~105MB — far below 1024MB, so at the default the
+guard should only fire on a real leak.
+
+Observation: the first invocation on the new image logged `INIT_REPORT Init
+Duration: 10000.02 ms … Status: timeout` — init hit Lambda's 10s limit and
+was re-run inside the invoke (the job still succeeded; M3's cold init was
+4.9s). Likely first-pull image loading right after a deploy; watch for it
+on ordinary cold starts. If it recurs, look at module-level import time
+(cv2, boto3, the pipeline).
+
+**Added after M4.5: job claim** (2026-11-30, image `stack-worker:m4.6`). The `done` check only stopped *finished* duplicates; two runs
+arriving while a job was still `processing` would both stack it. The worker
+now claims the job with a DynamoDB conditional write before starting —
+`status = queued`, or `processing` with `started_at` older than
+`JOB_TIMEOUT_S` (300s, = function timeout) so SQS retries after a crash can
+still reclaim it. Anything else is skipped: `done` / `failed` are final (to
+retry a failed job, set it back to `queued`), recent `processing` means
+another run owns it. Checked offline across all states plus a two-claim
+race; boto3 1.42.97 supports `ReturnValuesOnConditionCheckFailure`.
+Consequence for M5: the start endpoint must set `queued` before sending
+the message, or the worker will skip the job.
+
+Race test on Lambda ✅ (job `test-m46`, two messages in one
+`send-message-batch`): both runs started within 1ms in separate
+environments. One claimed the job and stacked it (237 / 47, `done`, 31.1s
+cold); the other logged "not claimable (status processing, started_at …)"
+40ms after the claim and finished in 74ms. Queue and DLQ empty. Cold init
+was ~1.6s on both, so the 10s init timeout seen on m4.5's first run didn't
+recur.
+
+**Next: M5 — API job endpoints.**
 
 Nothing gets created in AWS without an explicit go-ahead.
 
