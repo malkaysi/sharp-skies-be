@@ -2,6 +2,7 @@ import logging
 import resource
 import sys
 import time
+from collections.abc import Callable
 
 from app.services.alignment_service import align_frames
 from app.services.image_encode import encode_png
@@ -22,13 +23,24 @@ def peak_rss_mb() -> float:
     return kb_or_bytes / 1024 if sys.platform != "darwin" else kb_or_bytes / (1024 * 1024)
 
 
-def run_stack(data: bytes, filename: str, top_percent: float = 0.0) -> tuple[bytes, dict]:
+def run_stack(
+    data: bytes,
+    filename: str,
+    top_percent: float = 0.0,
+    on_phase: Callable[[str], None] | None = None,
+) -> tuple[bytes, dict]:
     """Scores, selects, aligns and stacks a video's frames.
 
     Shared by the FastAPI `/stack` route and the Lambda stack worker, so both
     run the exact same pipeline. Raises ValueError if no frames can be read.
     Returns the stacked PNG bytes and the stats the frontend displays.
+
+    `on_phase`, if given, is called with each phase name as it starts —
+    "scoring", "aligning_stacking", "encoding" — so the worker can report
+    progress. Selection runs between scoring and aligning but is instant,
+    so it doesn't get a phase of its own.
     """
+    report = on_phase or (lambda _phase: None)
     t_start = time.time()
     logger.info(
         "stack start: file=%s size=%.1fMB | peak_rss=%.0fMB",
@@ -37,6 +49,7 @@ def run_stack(data: bytes, filename: str, top_percent: float = 0.0) -> tuple[byt
         peak_rss_mb(),
     )
 
+    report("scoring")
     scores = score_frames_streaming(data, filename, score_frame)
     frames_total = len(scores)
     logger.info("scored %d frames | peak_rss=%.0fMB", frames_total, peak_rss_mb())
@@ -50,6 +63,7 @@ def run_stack(data: bytes, filename: str, top_percent: float = 0.0) -> tuple[byt
     # through align_frames -> stack_frames one at a time, so peak memory
     # here is ~2 full-res frames + the running accumulator, not
     # frames_selected of them.
+    report("aligning_stacking")
     reference_index = selected_indices[0]
     reference = extract_frames_by_index(data, filename, [reference_index])[0]
     frame_h, frame_w = reference.shape[:2]
@@ -71,6 +85,7 @@ def run_stack(data: bytes, filename: str, top_percent: float = 0.0) -> tuple[byt
     logger.info("aligned + stacked | peak_rss=%.0fMB", peak_rss_mb())
 
     elapsed_ms = int((time.time() - t_start) * 1000)
+    report("encoding")
     png = encode_png(result)
     logger.info("stack done in %dms | peak_rss=%.0fMB", elapsed_ms, peak_rss_mb())
 

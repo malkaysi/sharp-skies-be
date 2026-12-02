@@ -153,6 +153,20 @@ cold); the other logged "not claimable (status processing, started_at …)"
 was ~1.6s on both, so the 10s init timeout seen on m4.5's first run didn't
 recur.
 
+**Added: job phases** (2026-12-01, code done, not yet deployed).
+`run_stack` takes an optional `on_phase` callback ("scoring",
+"aligning_stacking", "encoding"); the Render route doesn't pass one. The
+worker writes `phase` to the job row: `downloading` in the same conditional
+write as the claim, then the pipeline's phases, then `uploading`. Phase
+writes are best effort (a failed write logs a warning, the job carries on).
+Checked: real pipeline on `moon2.mp4` locally fires the phases in order and
+the PNG is byte-identical to a run without the callback; mocked worker run
+writes the full sequence, and survives a failed phase write. The frontend
+gets phases by polling `GET /api/jobs/{id}` (M5) — no push needed.
+
+Still to do: deploy as `stack-worker:m4.7` and check one real job's row
+walks through the phases.
+
 **Next: M5 — API job endpoints.**
 
 Nothing gets created in AWS without an explicit go-ahead.
@@ -236,6 +250,7 @@ passes through API memory.
 |---|---|---|
 | `job_id` | string (uuid4) | PK |
 | `status` | `pending_upload` \| `queued` \| `processing` \| `done` \| `failed` | |
+| `phase` | `downloading` \| `scoring` \| `aligning_stacking` \| `encoding` \| `uploading` | Progress within `processing`, written by the worker; the last one stays after `done`/`failed` |
 | `top_percent` | number | From request |
 | `filename` | string | Original name, for download naming |
 | `result_key` | string | `results/{job_id}.png`, set when done |
@@ -252,7 +267,7 @@ passes through API memory.
   Validates `top_percent` in [0, 100] (same rule as today).
 - `POST /api/jobs/{job_id}/start` → `202 {job_id, status: "queued"}`.
   Rejects if the upload object doesn't exist.
-- `GET /api/jobs/{job_id}` → `{status, ...stats, result_url?, error?}`.
+- `GET /api/jobs/{job_id}` → `{status, phase?, ...stats, result_url?, error?}`.
   `result_url` is a short-lived presigned GET for the PNG.
 
 ### Lambda configuration (starting values, tune with real videos)
@@ -347,7 +362,8 @@ DLQ.
   (`AWS_REGION`, `STACK_BUCKET`, `STACK_QUEUE_URL`, `STACK_JOBS_TABLE`).
 - Render gets an IAM user/keys scoped to: presign S3, `SendMessage`, DynamoDB
   read/write on `stack_jobs`.
-- S3 bucket CORS allows `PUT` from the frontend origins.
+- S3 bucket CORS allows `POST` (presigned POST, see below) from the frontend
+  origins.
 - `queued` status: nothing sets it today (the worker only writes
   `processing` / `done` / `failed`). `POST /api/jobs/{id}/start` sets
   `status=queued` and `queued_at` *before* `SendMessage`, so a job waiting
@@ -356,12 +372,63 @@ DLQ.
   older than the Lambda timeout → `failed`) must not apply to `queued` —
   a queued job can legitimately wait minutes during a burst.
 
-**Done when:** the full flow works with curl: create job → PUT video → start →
+**Progress (2026-12-01):** code done, checked offline (FastAPI TestClient,
+fake DynamoDB/SQS, real presigning with fake credentials).
+- `app/services/stack_jobs.py` — all AWS calls + settings (env:
+  `AWS_REGION`, `STACK_BUCKET`, `STACK_QUEUE_URL`, `STACK_JOBS_TABLE`,
+  optional `MAX_UPLOAD_MB`, default 500). Clients are lazy: without the env
+  vars the API still starts and `/api/jobs*` return 503.
+- `app/routes/jobs.py` — the three endpoints.
+- Upload is a **presigned POST** (not PUT) so S3 enforces
+  `content-length-range` ≤ `MAX_UPLOAD_MB`. `POST /api/jobs` returns
+  `{job_id, upload: {url, fields}, max_upload_bytes}`; the client sends a
+  multipart form with all `fields` then `file`. URL is regional
+  (`bucket.s3.us-east-2.amazonaws.com`) to avoid a CORS-breaking redirect.
+- Extensions allowed: `.avi .ser .mov .mp4` (same as the frontend).
+- `start` is idempotent: `pending_upload → queued` is a conditional write,
+  so repeated calls return 202 with the current status and send one message.
+  If `SendMessage` fails, the row goes back to `pending_upload` (502).
+  `failed` jobs → 409 (create a new job).
+- `GET` reports `processing` jobs with no update for 300s + 60s as
+  `failed` ("processing timed out") without writing it, so a later SQS
+  retry that finishes the job still wins.
+- `boto3==1.42.97` (+ deps) added to the API's `requirements.txt`.
+
+IAM user `sharp-skies-api` created (2026-12-01), inline policy
+`stack-jobs-api`: S3 PutObject+GetObject on `uploads/*`, GetObject on
+`results/*`, SQS SendMessage on `stack-jobs`, DynamoDB Put/Get/UpdateItem
+on `stack_jobs`. Verified with `iam simulate-principal-policy` (needed
+actions allowed; delete/scan/list/receive/DLQ denied); no console login.
+No `s3:ListBucket`, so HEAD on a missing upload returns 403 — the "is it
+uploaded" check treats 403 like 404.
+
+Curl test against local uvicorn ✅ (2026-12-01, running as
+`sharp-skies-api` via `.env`, job `36033946-…`): start before upload → 409;
+presigned POST upload of `moon2.mp4` → 204 (7.7s); start → 202 `queued`,
+second start → 202, one message; poll → `processing` → `done` after ~17s
+(237 / 47, 19.8%, elapsed 20.1s); `result_url` → 200, `image/png`,
+`attachment; filename="moon2_stacked.png"`, 2,206,157 bytes (same as M4's
+`test-m4.png`). No `phase` in the poll: function still on `m4.6`.
+
+S3 CORS set (2026-12-01): origins `http://localhost:5173` and
+`https://www.sharp-skies.com` (apex redirects to www), methods POST + GET,
+max age 3600. Verified with preflights: prod origin → 200 with the allow
+headers; an unlisted origin → 403.
+
+Still to do: deploy worker `m4.7` (phases), set the AWS env vars on Render
+and repeat the curl test against the Render URL.
+
+**Done when:** the full flow works with curl: create job → POST video → start →
 poll until `done` → download PNG.
 
 ### M6 — Frontend + cutover
 - `sharp-skies-fe` `stackVideo` service switches to create → upload → start →
   poll (e.g. every 2s, with a max wait). Processing phase UI stays the same.
+- Pipeline steps follow the job's real `phase` instead of timers
+  (`pipeline-steps.tsx`): downloading → "Extract Frames" active;
+  scoring → "Score Frames"; aligning_stacking → "Select Best" done and
+  "Align Frames"/"Stack" active; encoding/uploading → all but the last
+  done; `done` → all done.
 - Show a separate "waiting in line" state while the job is `queued`. Today
   the UI has only `"processing" | "result"` phases (`types/stacker.ts`) and
   the pipeline steps are timer-simulated (`pipeline-steps.tsx`), so a long
@@ -451,6 +518,36 @@ alignment and scoring *decisions*.
   baseline, with a side-by-side check at 100% zoom on crater edges,
 - ≥90% of selected frames match the full-resolution scoring,
 - the end-to-end table is updated.
+
+### M9 — Protect job creation (rate limiting) — to be designed
+`POST /api/jobs` has no auth, so anyone can create jobs and get upload URLs
+(storage + compute abuse). Existing backstops: 500MB upload cap, concurrency
+cap 25 (~$5/hour worst case), 7-day lifecycle/TTL, $15 budget alert. Parked
+on 2026-12-01 to think through; notes so far:
+
+- **A frontend reverse proxy doesn't help**: the proxy is public too, and the
+  Render URL stays reachable directly. Protection has to live where requests
+  are handled (API or an edge firewall in front of it).
+- **Per-IP limits hit shared IPs**: households (fine), but colleges/offices,
+  mobile carrier NAT and VPNs/iCloud Private Relay put many people behind one
+  IP. So limits should catch scripts, not heavy use — draft numbers:
+  20 job creations/minute and 100/hour per IP; no limit on `/start` (one per
+  job already) or on polling.
+- Return **429 + `Retry-After`** and a friendly frontend message ("Too many
+  uploads from your network…"); log every 429 with the IP so real users
+  hitting it are visible.
+- **Client IP on Render**: read `X-Forwarded-For` from the *right* (the entry
+  Render's proxy added); left-hand entries are client-supplied and can be
+  faked. Verify Render's actual header behavior before relying on it.
+- **IPv6**: group by /64 — one home/phone often gets a whole /64.
+- In-memory limiter is enough for one Render instance (resets on deploy,
+  not shared across instances); Redis/DynamoDB if the API scales out.
+- Alternatives / additions: edge rate limiting (Cloudflare or Vercel
+  firewall), Cloudflare Turnstile on job creation (no shared-IP problem),
+  per-user quotas once accounts exist (open question 3 — the real fix).
+- Related small hardening: shorten the upload URL expiry from 1h to ~15 min
+  (S3 checks it at upload start, so slow uploads still finish); never log
+  full presigned URLs (signature is in the query string).
 
 ## Error handling
 

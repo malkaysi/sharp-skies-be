@@ -116,7 +116,9 @@ def process_job(job_id: str) -> dict:
         t0 = time.time()
         with open(local_path, "rb") as f:
             data = f.read()
-        png, stats = run_stack(data, filename, top_percent)
+        png, stats = run_stack(
+            data, filename, top_percent, on_phase=lambda phase: _set_phase(job_id, phase)
+        )
         stack_ms = _ms_since(t0)
     except ValueError as e:
         # Unreadable/unsupported video — a user error, not worth retrying.
@@ -126,6 +128,7 @@ def process_job(job_id: str) -> dict:
         if os.path.exists(local_path):
             os.remove(local_path)
 
+    _set_phase(job_id, "uploading")
     t0 = time.time()
     s3.put_object(Bucket=BUCKET, Key=result_key, Body=png, ContentType="image/png")
     upload_ms = _ms_since(t0)
@@ -164,17 +167,22 @@ def _claim_job(job_id: str) -> bool:
     try:
         table.update_item(
             Key={"job_id": job_id},
-            UpdateExpression="SET #status = :processing, #started_at = :now, #updated_at = :now",
+            UpdateExpression=(
+                "SET #status = :processing, #phase = :downloading, "
+                "#started_at = :now, #updated_at = :now"
+            ),
             ConditionExpression=(
                 "#status = :queued OR (#status = :processing AND #started_at < :stale_before)"
             ),
             ExpressionAttributeNames={
                 "#status": "status",
+                "#phase": "phase",
                 "#started_at": "started_at",
                 "#updated_at": "updated_at",
             },
             ExpressionAttributeValues={
                 ":processing": "processing",
+                ":downloading": "downloading",
                 ":queued": "queued",
                 ":now": now.isoformat(),
                 ":stale_before": stale_before,
@@ -193,6 +201,21 @@ def _claim_job(job_id: str) -> bool:
         )
         return False
     return True
+
+
+def _set_phase(job_id: str, phase: str) -> None:
+    """Report progress within `processing` for the frontend's poll.
+
+    Phases, in order: downloading (set by the claim), scoring,
+    aligning_stacking, encoding (from run_stack), uploading. The last one
+    stays on the row after `done` / `failed`, which shows where a failed job
+    stopped. Best effort: a failed write shouldn't fail a working job.
+    """
+    logger.info("job %s: phase %s", job_id, phase)
+    try:
+        _update_job(job_id, phase=phase)
+    except Exception:
+        logger.warning("job %s: couldn't record phase %s", job_id, phase, exc_info=True)
 
 
 def _attr(item: dict, name: str):
