@@ -1,6 +1,6 @@
 """Stacking jobs: create -> browser uploads to S3 -> start -> poll.
 
-Replaces `POST /api/stack` for the Lambda path. The video never passes
+Replaced the old inline `POST /api/stack` (removed in M6). The video never passes
 through this API: the browser uploads it straight to S3 with the presigned
 POST from `create_job`, and downloads the PNG with a presigned GET.
 

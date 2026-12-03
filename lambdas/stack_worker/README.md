@@ -5,10 +5,10 @@ Runs the video-stacking pipeline (`app/services/video_reader_service.py`,
 `image_io.py`) as a container-image Lambda function, instead of inline in
 the FastAPI `/stack` route.
 
-Status: M1–M5 done — the API's `/api/jobs` endpoints (on Render) create
+Status: M1–M6 done — the API's `/api/jobs` endpoints (on Render) create
 jobs, hand out presigned S3 upload/download URLs and queue jobs; the
 `stack-jobs` SQS queue triggers this function, which reports progress
-phases and has a memory guard + job claim. M6 (frontend + cutover) in progress: the frontend uses the job API locally, not deployed yet. See SPEC.md, "Where we
+phases and has a memory guard + job claim. M6 done: the frontend uses the job API in production and `/api/stack` is removed. Next: M7. See SPEC.md, "Where we
 left off".
 
 ## Why this exists

@@ -167,8 +167,8 @@ gets phases by polling `GET /api/jobs/{id}` (M5) — no push needed.
 Deployed as `stack-worker:m4.7`; phases verified end-to-end through the
 API in M5's Render test.
 
-**In progress: M6 — Frontend + cutover** (2026-12-02, `sharp-skies-fe`
-branch `lambda-stack`, uncommitted). `stackVideo` now does create → S3
+**Done: M6 — Frontend + cutover** (2026-12-02, `sharp-skies-fe`
+branch `lambda-stack`). `stackVideo` now does create → S3
 presigned POST (with upload progress) → start → poll every 2s (15 min max
 wait, tolerates 3 failed polls in a row, stops on a 4xx) → fetch the PNG
 from `result_url`. UI states: Uploading (with %) → Starting (queued under
@@ -203,11 +203,21 @@ to the generated one. Memory: no change (moon2 peak 492MB locally; the
 scores list was already in memory). Verified in the browser against m4.8:
 moon2's curve is 1.0, 0.758, then ~0.65 sloping to 0.40.
 
-Left in M6: deploy the frontend to Vercel and repeat the two-browser test
-on prod, then remove `POST /api/stack` and `_cv2_pipeline_lock` from the API. Render
-needs a redeploy for the new `jobs.py` fields (until then prod charts use
-the fallback).
+**M6 done ✅** (2026-12-02) — frontend on Vercel, API on Render, worker
+`m4.8`. Production test (www.sharp-skies.com, two browser contexts at once):
 
+| Video | Upload | Start → done | Worker `elapsed_ms` | Click → result |
+|---|---|---|---|---|
+| `moon2.mp4` 22.4MB | 9.6s | 20.8s | 18.4s | 34s |
+| `IMG_2036.MOV` 5.7MB | 3.1s | 25.0s | 24.1s | 30s |
+
+Both got correct results (237 / 47 and 316 / 63), the real quality curve
+showed during Align on prod, and every poll to Render returned 200 while both
+ran. `POST /api/stack` and `_cv2_pipeline_lock` removed from the API
+(`app/routes/stack.py` deleted; `stack_pipeline.py` stays until M7 since the
+worker imports it) — needs a Render deploy.
+
+**Next: M7 — Separate worker repo** (or M8 / M9; see below).
 
 Nothing gets created in AWS without an explicit go-ahead.
 

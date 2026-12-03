@@ -31,8 +31,8 @@ def run_stack(
 ) -> tuple[bytes, dict]:
     """Scores, selects, aligns and stacks a video's frames.
 
-    Shared by the FastAPI `/stack` route and the Lambda stack worker, so both
-    run the exact same pipeline. Raises ValueError if no frames can be read.
+    Run by the Lambda stack worker (the API's old inline `/stack` route was
+    removed in M6). Raises ValueError if no frames can be read.
     Returns the stacked PNG bytes and the stats the frontend displays.
 
     `on_phase`, if given, is called with each phase name as it starts —
