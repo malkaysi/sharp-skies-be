@@ -5,10 +5,10 @@ Runs the video-stacking pipeline (`app/services/video_reader_service.py`,
 `image_io.py`) as a container-image Lambda function, instead of inline in
 the FastAPI `/stack` route.
 
-Status: M1–M4.5 done — the `stack-jobs` SQS queue triggers the function
-(verified with a real and a corrupt video), and a memory guard recycles
-warm environments over `RSS_LIMIT_MB` (default 1024). Next: M5 (API job
-endpoints). See SPEC.md, "Where we
+Status: M1–M5 done — the API's `/api/jobs` endpoints (on Render) create
+jobs, hand out presigned S3 upload/download URLs and queue jobs; the
+`stack-jobs` SQS queue triggers this function, which reports progress
+phases and has a memory guard + job claim. M6 (frontend + cutover) in progress: the frontend uses the job API locally, not deployed yet. See SPEC.md, "Where we
 left off".
 
 ## Why this exists
@@ -29,8 +29,7 @@ runs the same pipeline, writes the result back to S3.
 - [x] S3 bucket + IAM role (plus DynamoDB, ECR, budget — see SPEC.md)
 - [x] Deployed to Lambda, manually invoked against a real test video
 - [x] SQS wired in front of it (`stack-jobs` + DLQ `stack-jobs-dlq`)
-- [ ] `/stack` route in `app/routes/stack.py` updated to enqueue instead of
-      processing inline
+- [x] `/api/jobs` endpoints (M5) enqueue jobs; `/stack` route removed in M6
 
 ## Changing the concurrency cap
 

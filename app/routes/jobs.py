@@ -88,8 +88,10 @@ def start_job(job_id: str):
 
 @router.get("/jobs/{job_id}")
 def get_job(job_id: str):
-    """Poll a job. `phase` is set while `processing`; stats and a
-    short-lived `result_url` once `done`; `error` once `failed`."""
+    """Poll a job. `phase` is set while `processing`, plus the frame
+    selection (frames_total, frames_selected, quality_curve) once frames are
+    picked; full stats and a short-lived `result_url` once `done`; `error`
+    once `failed`."""
     with _aws():
         job = _require_job(job_id)
         status = job.get("status")
@@ -108,10 +110,12 @@ def get_job(job_id: str):
             out["error"] = "processing timed out"
         elif status == "processing":
             out["phase"] = job.get("phase")
+            # Written with the aligning_stacking phase, once frames are picked.
+            if "quality_curve" in job:
+                out.update(_selection(job))
         elif status == "done":
             out.update(
-                frames_total=_num(job.get("frames_total")),
-                frames_selected=_num(job.get("frames_selected")),
+                **_selection(job),
                 top_percent=_num(job.get("top_percent_actual")),
                 elapsed_ms=_num(job.get("elapsed_ms")),
                 result_url=stack_jobs.result_url(job),
@@ -126,6 +130,14 @@ def _require_job(job_id: str) -> dict:
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     return job
+
+
+def _selection(job: dict) -> dict:
+    return {
+        "frames_total": _num(job.get("frames_total")),
+        "frames_selected": _num(job.get("frames_selected")),
+        "quality_curve": [_num(v) for v in job.get("quality_curve", [])],
+    }
 
 
 def _num(value):

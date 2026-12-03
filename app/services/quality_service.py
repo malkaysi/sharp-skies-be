@@ -28,6 +28,28 @@ def select_indices(scores: list[float], top_percent: float = 0.0) -> list[int]:
     return order[:k]
 
 
+def quality_curve(scores: list[float], points: int = 48) -> list[float]:
+    """Scores sorted best-first, sampled down to at most `points` values and
+    scaled so the best frame is 1.0 — small enough to keep on the job row
+    and draw as the frontend's frame-quality chart.
+
+    Sampling is even across the sorted list, so a cutoff at the first
+    `frames_selected / frames_total` of the curve lines up with selection.
+    """
+    n = len(scores)
+    if n == 0:
+        return []
+    # Plain floats: scores can be numpy float32, which neither JSON nor
+    # boto3's DynamoDB serializer accepts.
+    ranked = sorted((float(s) for s in scores), reverse=True)
+    best = ranked[0]
+    if n > points:
+        ranked = [ranked[round(i * (n - 1) / (points - 1))] for i in range(points)]
+    if best <= 0:
+        return [0.0] * len(ranked)
+    return [round(s / best, 3) for s in ranked]
+
+
 def _auto_select_count(sorted_scores: list[float]) -> int:
     n = len(sorted_scores)
     min_k = max(1, int(n * 0.20))

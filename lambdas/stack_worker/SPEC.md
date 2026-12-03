@@ -4,7 +4,7 @@ Move the video-stacking pipeline out of the FastAPI `/api/stack` route and into
 an SQS-triggered container Lambda, so heavy jobs run in isolation and many
 users can stack videos at the same time.
 
-## Where we left off (2026-11-30)
+## Where we left off (2026-12-02)
 
 **Done:** M0 and M1. The real pipeline runs in the Lambda container locally
 (branch `lambda-m1`). `run_stack()` in `app/services/stack_pipeline.py` is
@@ -153,7 +153,7 @@ cold); the other logged "not claimable (status processing, started_at …)"
 was ~1.6s on both, so the 10s init timeout seen on m4.5's first run didn't
 recur.
 
-**Added: job phases** (2026-12-01, code done, not yet deployed).
+**Added: job phases** (2026-12-01, `m4.7`).
 `run_stack` takes an optional `on_phase` callback ("scoring",
 "aligning_stacking", "encoding"); the Render route doesn't pass one. The
 worker writes `phase` to the job row: `downloading` in the same conditional
@@ -164,10 +164,50 @@ the PNG is byte-identical to a run without the callback; mocked worker run
 writes the full sequence, and survives a failed phase write. The frontend
 gets phases by polling `GET /api/jobs/{id}` (M5) — no push needed.
 
-Still to do: deploy as `stack-worker:m4.7` and check one real job's row
-walks through the phases.
+Deployed as `stack-worker:m4.7`; phases verified end-to-end through the
+API in M5's Render test.
 
-**Next: M5 — API job endpoints.**
+**In progress: M6 — Frontend + cutover** (2026-12-02, `sharp-skies-fe`
+branch `lambda-stack`, uncommitted). `stackVideo` now does create → S3
+presigned POST (with upload progress) → start → poll every 2s (15 min max
+wait, tolerates 3 failed polls in a row, stops on a 4xx) → fetch the PNG
+from `result_url`. UI states: Uploading (with %) → Starting (queued under
+10s) → Waiting in line (queued over 10s) → Processing, with pipeline steps
+driven by `phase`. Steps stay pending until `processing`. The 3s simulated
+minimum and step timers are gone. Errors show the API's `detail` or the
+job's `error`. Fixed the `client.ts` base-URL fallback. Client timings are
+logged to the console as `stack timings`.
+
+Tested locally in Chromium (Playwright, local API + Vite, real AWS):
+two browser contexts stacking different videos at once both got correct
+results; a corrupt video showed "Stacking failed: No frames could be read
+from video file" ~5s in. End-to-end baseline (home connection):
+
+| Video | Upload | Start → done | Worker `elapsed_ms` | Click → result |
+|---|---|---|---|---|
+| `moon2.mp4` 22.4MB | 7.6–9.7s | 16.6–18.6s | 14.7–15.7s | 25–31s |
+| `IMG_2036.MOV` 5.7MB (concurrent with moon2) | 2.8s | 27.6s | 24.7s | 32s |
+
+**Real frame-quality chart** (2026-12-02, worker `stack-worker:m4.8`).
+Both charts used to be decorative (processing: shimmering flat bars;
+result: a generated curve with only the cutoff line real). Now
+`quality_curve()` (`quality_service.py`) sorts the scores best-first, samples
+48 evenly spaced points and scales them so the best frame is 1.0. `run_stack`
+passes `frames_total`, `frames_selected` and `quality_curve` with the
+`aligning_stacking` phase; the worker writes them in the same update as the
+phase and again at `done`; `GET /api/jobs/{id}` returns them while
+processing (once present) and when done. The processing chart switches from
+the shimmer to the real curve + cutoff + "47 of 237 frames selected" as Align
+starts; the result chart draws the real curve. Jobs without a curve fall back
+to the generated one. Memory: no change (moon2 peak 492MB locally; the
+scores list was already in memory). Verified in the browser against m4.8:
+moon2's curve is 1.0, 0.758, then ~0.65 sloping to 0.40.
+
+Left in M6: deploy the frontend to Vercel and repeat the two-browser test
+on prod, then remove `POST /api/stack` and `_cv2_pipeline_lock` from the API. Render
+needs a redeploy for the new `jobs.py` fields (until then prod charts use
+the fallback).
+
 
 Nothing gets created in AWS without an explicit go-ahead.
 
@@ -415,8 +455,16 @@ S3 CORS set (2026-12-01): origins `http://localhost:5173` and
 max age 3600. Verified with preflights: prod origin → 200 with the allow
 headers; an unlisted origin → 403.
 
-Still to do: deploy worker `m4.7` (phases), set the AWS env vars on Render
-and repeat the curl test against the Render URL.
+Worker `m4.7` (phases) deployed. Render (`https://sharp-skies-be.onrender.com`)
+has the AWS env vars.
+
+**M5 done ✅** (2026-12-01) — curl test against Render, job `35795a30-…`:
+start before upload → 409; presigned POST of `moon2.mp4` → 204 (7.7s); start →
+202 `queued`, again → 202; poll every 0.5s saw `queued` → `downloading`
+(+1.6s) → `scoring` (+2.3s) → `aligning_stacking` (+6.3s) → `uploading`
+(+17.6s) → `done` (+18.4s) — `encoding` is under a second, between polls;
+237 / 47, 19.8%, worker elapsed 15.9s; download 200, `moon2_stacked.png`,
+byte-identical to the local-API run. API CORS allows the prod origin.
 
 **Done when:** the full flow works with curl: create job → POST video → start →
 poll until `done` → download PNG.
