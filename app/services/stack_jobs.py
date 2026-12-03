@@ -5,6 +5,11 @@ routes don't care where the API runs. On Render, credentials come from
 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY; on ECS/EC2 boto3 picks up the
 task/instance role instead, with no code change.
 
+The stacking itself runs in the worker Lambda, which lives in its own repo,
+`sharp-skies-stacker`. Its SPEC.md owns the contract this module follows:
+the SQS message ({"job_id"}), the `stack_jobs` fields and the S3 key layout.
+Contract changes ship in the worker first, backwards-compatibly.
+
 Clients are created on first use, so the API still starts (and /enhance,
 /background keep working) when the AWS settings aren't configured.
 """
